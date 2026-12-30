@@ -310,15 +310,23 @@ class DEMConstraint:
 
         # Precompute 3x3 dilated DSM (local max) and eroded DTM (local min) once on GPU
         # so the soft elevation loss only needs a single integer lookup per Gaussian.
+        # Keep raw DSM/valid 2D maps (~10 MB at 0.25m) for accurate virtual-camera ray-casting.
         with torch.no_grad():
-            dsm_2d = torch.from_numpy(dsm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
+            self.dsm_raw_2d = torch.from_numpy(dsm_clean).to(self.device).contiguous()
+            self.valid_raw_2d = torch.from_numpy(valid_mask).to(self.device).contiguous()
             dtm_2d = torch.from_numpy(dtm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
-            dsm_pad = F.pad(dsm_2d, (1, 1, 1, 1), mode="constant", value=-1e9)
+            dsm_pad = F.pad(self.dsm_raw_2d.unsqueeze(0).unsqueeze(0), (1, 1, 1, 1), mode="constant", value=-1e9)
             dtm_pad = F.pad(dtm_2d, (1, 1, 1, 1), mode="constant", value=1e9)
             self.dsm_dilated_2d = F.max_pool2d(dsm_pad, kernel_size=3, stride=1, padding=0).squeeze(0).squeeze(0).contiguous()
             self.dtm_eroded_2d = (-F.max_pool2d(-dtm_pad, kernel_size=3, stride=1, padding=0)).squeeze(0).squeeze(0).contiguous()
             self.valid_dilated_2d = ((self.dsm_dilated_2d > -1e8) & (self.dtm_eroded_2d < 1e8)).contiguous()
-            del dsm_2d, dtm_2d, dsm_pad, dtm_pad
+            if valid_mask.any():
+                self.dsm_global_max = float(np.max(dsm_grid[valid_mask]))
+                self.dtm_global_min = float(np.min(dtm_grid[valid_mask]))
+            else:
+                self.dsm_global_max = 0.0
+                self.dtm_global_min = 0.0
+            del dtm_2d, dsm_pad, dtm_pad
 
         self.inv_px_x = float(self.W) / self.span_x
         self.inv_px_y = float(self.H) / self.span_y

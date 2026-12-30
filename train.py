@@ -18,6 +18,7 @@ import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func
 from utils.dem_utils import DEMConstraint
+from utils.virtual_cam_utils import build_virtual_cameras, compute_virtual_depth_loss
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
@@ -72,11 +73,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             device="cuda",
         )
 
+    virtual_cameras = []
+    virtual_cam_stack = []
+    vcam_depth_weight = get_expon_lr_func(opt.vcam_depth_weight_init, opt.vcam_depth_weight_final, max_steps=opt.iterations)
+    if opt.use_virtual_cams:
+        if dem_constraint is None:
+            raise ValueError("Enabling --use_virtual_cams requires --use_dem_constraint (with --dsm_path and --dtm_path).")
+        virtual_cameras = build_virtual_cameras(
+            train_cameras=scene.getTrainCameras(),
+            dem_constraint=dem_constraint,
+            mode=opt.vcam_mode,
+            max_virtual_cams=opt.vcam_max_cams,
+            edge_factor=opt.vcam_edge_factor,
+            render_scale=opt.vcam_render_scale,
+            max_slope=opt.vcam_max_slope,
+            min_valid_ratio=opt.vcam_min_valid_ratio,
+            num_coarse_steps=opt.vcam_coarse_steps,
+            num_refine_steps=opt.vcam_refine_steps,
+            data_device="cpu",
+        )
+
     viewpoint_stack = scene.getTrainCameras().copy()
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
     ema_dem_loss_for_log = 0.0
+    ema_vcam_loss_for_log = 0.0
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -194,6 +216,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 }
                 if dem_constraint is not None:
                     postfix["DEM"] = f"{ema_dem_loss_for_log:.{5}f}"
+                if virtual_cameras:
+                    postfix["VCam"] = f"{ema_vcam_loss_for_log:.{5}f}"
                 progress_bar.set_postfix(postfix)
                 progress_bar.update(10)
             if iteration == opt.iterations:
@@ -229,6 +253,41 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 else:
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
+
+            # Virtual camera DSM depth supervision (separate render + step for low peak VRAM and sparse_adam safety)
+            if (
+                virtual_cameras
+                and iteration >= opt.vcam_from_iter
+                and iteration <= opt.vcam_until_iter
+                and iteration % max(1, opt.vcam_interval) == 0
+                and iteration < opt.iterations
+            ):
+                vc_w = vcam_depth_weight(iteration)
+                if vc_w > 0:
+                    if not virtual_cam_stack:
+                        virtual_cam_stack = virtual_cameras.copy()
+                    vcam = virtual_cam_stack.pop(randint(0, len(virtual_cam_stack) - 1))
+                    with torch.enable_grad():
+                        v_render_pkg = render(vcam, gaussians, pipe, background, use_trained_exp=False, separate_sh=SPARSE_ADAM_AVAILABLE)
+                        v_pred_invdepth = v_render_pkg["depth"]
+                        v_tgt_invdepth = vcam.target_invdepth.cuda()
+                        v_mask = vcam.depth_mask.cuda()
+                        v_loss_raw = compute_virtual_depth_loss(v_pred_invdepth, v_tgt_invdepth, v_mask)
+                        v_loss = vc_w * v_loss_raw
+                        v_loss.backward()
+                    v_radii = v_render_pkg["radii"]
+                    if use_sparse_adam:
+                        v_visible = v_radii > 0
+                        gaussians.optimizer.step(v_visible, v_radii.shape[0])
+                        gaussians.optimizer.zero_grad(set_to_none=True)
+                    else:
+                        gaussians.optimizer.step()
+                        gaussians.optimizer.zero_grad(set_to_none=True)
+                    v_loss_val = float(v_loss_raw.item())
+                    ema_vcam_loss_for_log = 0.4 * v_loss_val + 0.6 * ema_vcam_loss_for_log
+                    if tb_writer:
+                        tb_writer.add_scalar("vcam/depth_loss_raw", v_loss_val, iteration)
+                        tb_writer.add_scalar("vcam/depth_weight", vc_w, iteration)
 
             # DSM/DTM hard constraint (directional split + excess prune) after optimizer step
             # so sparse_adam radii shape always matches current Gaussian count.

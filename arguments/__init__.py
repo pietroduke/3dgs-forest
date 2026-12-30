@@ -126,6 +126,21 @@ class OptimizationParams(ParamGroup):
         self.dem_max_split_per_step = 5000
         self.dem_split_children = 2
         self.dem_prune_out_of_bounds = False
+        # Virtual camera DSM depth supervision parameters
+        self.use_virtual_cams = False
+        self.vcam_mode = "both"
+        self.vcam_max_cams = 120
+        self.vcam_edge_factor = 1.8
+        self.vcam_render_scale = 0.25
+        self.vcam_max_slope = 5.0
+        self.vcam_min_valid_ratio = 0.05
+        self.vcam_coarse_steps = 48
+        self.vcam_refine_steps = 6
+        self.vcam_from_iter = 1000
+        self.vcam_until_iter = 25_000
+        self.vcam_interval = 10
+        self.vcam_depth_weight_init = 0.05
+        self.vcam_depth_weight_final = 0.005
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
