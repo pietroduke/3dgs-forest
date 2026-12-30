@@ -558,7 +558,22 @@ class DEMConstraint:
 
         with torch.no_grad():
             if active_mask is not None:
-                cand_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                if active_mask.dtype == torch.bool:
+                    mask_1d = active_mask
+                    if mask_1d.ndim > 1:
+                        if mask_1d.shape[0] == raw_xyz.shape[0]:
+                            mask_1d = mask_1d.reshape(raw_xyz.shape[0], -1).any(dim=-1)
+                        else:
+                            mask_1d = mask_1d.reshape(-1)
+                    if mask_1d.shape[0] != raw_xyz.shape[0]:
+                        raise ValueError(
+                            f"active_mask length ({mask_1d.shape[0]}) does not match Gaussians count ({raw_xyz.shape[0]}). "
+                            f"Original active_mask shape: {tuple(active_mask.shape)}"
+                        )
+                    cand_idx = torch.nonzero(mask_1d, as_tuple=False).reshape(-1)
+                else:
+                    # gaussian_renderer returns visibility_filter as (radii > 0).nonzero() with shape (K, 1)
+                    cand_idx = active_mask.reshape(-1).long()
                 if cand_idx.numel() == 0:
                     zero = raw_xyz.new_tensor(0.0)
                     return zero, {"num_valid": 0.0, "num_above": 0.0, "num_below": 0.0, "max_excess": 0.0}
