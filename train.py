@@ -17,6 +17,7 @@ from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state, get_expon_lr_func
+from utils.dem_utils import DEMConstraint
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
@@ -63,10 +64,19 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     use_sparse_adam = opt.optimizer_type == "sparse_adam" and SPARSE_ADAM_AVAILABLE 
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)
 
+    dem_constraint = None
+    if opt.use_dem_constraint:
+        dem_constraint = DEMConstraint.from_args(
+            opt_args_with_source(opt, dataset.source_path),
+            scene_points_xyz=gaussians.get_xyz.detach().cpu().numpy(),
+            device="cuda",
+        )
+
     viewpoint_stack = scene.getTrainCameras().copy()
     viewpoint_indices = list(range(len(viewpoint_stack)))
     ema_loss_for_log = 0.0
     ema_Ll1depth_for_log = 0.0
+    ema_dem_loss_for_log = 0.0
 
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
     first_iter += 1
@@ -139,6 +149,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         else:
             Ll1depth = 0
 
+        # DSM/DTM soft elevation hinge loss
+        Ldem_val = 0.0
+        dem_stats = None
+        if dem_constraint is not None and opt.dem_lambda_loss > 0 and iteration >= opt.dem_loss_from_iter:
+            margin_high, margin_low = dem_constraint.get_margins(iteration, opt.iterations)
+            Ldem, dem_stats = dem_constraint.compute_elevation_loss(
+                xyz=gaussians.get_xyz,
+                scaling=gaussians.get_scaling,
+                rotation=gaussians._rotation,
+                opacity=gaussians.get_opacity,
+                margin_high=margin_high,
+                margin_low=margin_low,
+                k=opt.dem_extent_k,
+            )
+            loss = loss + opt.dem_lambda_loss * Ldem
+            Ldem_val = Ldem.item()
+
         loss.backward()
 
         iter_end.record()
@@ -147,9 +174,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
             ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
+            ema_dem_loss_for_log = 0.4 * Ldem_val + 0.6 * ema_dem_loss_for_log
 
             if iteration % 10 == 0:
-                progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}", "Depth Loss": f"{ema_Ll1depth_for_log:.{7}f}"})
+                postfix = {
+                    "Loss": f"{ema_loss_for_log:.{7}f}",
+                    "Depth Loss": f"{ema_Ll1depth_for_log:.{7}f}",
+                    "Points": f"{len(gaussians.get_xyz)}",
+                }
+                if dem_constraint is not None:
+                    postfix["DEM"] = f"{ema_dem_loss_for_log:.{5}f}"
+                progress_bar.set_postfix(postfix)
                 progress_bar.update(10)
             if iteration == opt.iterations:
                 progress_bar.close()
@@ -185,9 +220,47 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     gaussians.optimizer.step()
                     gaussians.optimizer.zero_grad(set_to_none = True)
 
+            # DSM/DTM hard constraint (directional split + excess prune) after optimizer step
+            # so sparse_adam radii shape always matches current Gaussian count.
+            if (
+                dem_constraint is not None
+                and iteration >= opt.dem_enforce_from_iter
+                and iteration % opt.dem_enforce_interval == 0
+                and iteration < opt.iterations
+            ):
+                margin_high, margin_low = dem_constraint.get_margins(iteration, opt.iterations)
+                enforce_stats = gaussians.enforce_dem_constraints(
+                    dem_constraint=dem_constraint,
+                    margin_high=margin_high,
+                    margin_low=margin_low,
+                    extent_k=opt.dem_extent_k,
+                    min_scale_for_split=opt.dem_min_scale_for_split,
+                    max_split_per_step=opt.dem_max_split_per_step,
+                    split_children=opt.dem_split_children,
+                    allow_split=(iteration <= opt.dem_split_until_iter),
+                    prune_out_of_bounds=opt.dem_prune_out_of_bounds,
+                )
+                if tb_writer:
+                    tb_writer.add_scalar("dem/pruned", enforce_stats["pruned"], iteration)
+                    tb_writer.add_scalar("dem/split", enforce_stats["split"], iteration)
+                    tb_writer.add_scalar("dem/children_kept", enforce_stats["children_kept"], iteration)
+                    tb_writer.add_scalar("dem/children_trimmed", enforce_stats["children_trimmed"], iteration)
+                    tb_writer.add_scalar("dem/margin_high", margin_high, iteration)
+                    tb_writer.add_scalar("dem/margin_low", margin_low, iteration)
+                    if dem_stats is not None:
+                        tb_writer.add_scalar("dem/soft_loss", Ldem_val, iteration)
+                        tb_writer.add_scalar("dem/num_above", dem_stats["num_above"], iteration)
+                        tb_writer.add_scalar("dem/num_below", dem_stats["num_below"], iteration)
+                        tb_writer.add_scalar("dem/max_excess", dem_stats["max_excess"], iteration)
+
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+
+def opt_args_with_source(opt, source_path):
+    merged = Namespace(**vars(opt))
+    merged.source_path = source_path
+    return merged
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -216,6 +289,7 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
         tb_writer.add_scalar('train_loss_patches/l1_loss', Ll1.item(), iteration)
         tb_writer.add_scalar('train_loss_patches/total_loss', loss.item(), iteration)
         tb_writer.add_scalar('iter_time', elapsed, iteration)
+        tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
 
     # Report test and samples of training set
     if iteration in testing_iterations:
@@ -248,7 +322,6 @@ def training_report(tb_writer, iteration, Ll1, loss, l1_loss, elapsed, testing_i
 
         if tb_writer:
             tb_writer.add_histogram("scene/opacity_histogram", scene.gaussians.get_opacity, iteration)
-            tb_writer.add_scalar('total_points', scene.gaussians.get_xyz.shape[0], iteration)
         torch.cuda.empty_cache()
 
 if __name__ == "__main__":

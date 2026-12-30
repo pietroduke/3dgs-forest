@@ -471,3 +471,168 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
+
+    @torch.no_grad()
+    def enforce_dem_constraints(
+        self,
+        dem_constraint,
+        margin_high: float,
+        margin_low: float,
+        extent_k: float = 2.0,
+        min_scale_for_split: float = 0.4,
+        max_split_per_step: int = 5000,
+        split_children: int = 2,
+        allow_split: bool = True,
+        prune_out_of_bounds: bool = False,
+    ):
+        """
+        Enforce DSM (upper) and DTM (lower) constraints on Gaussians:
+          1. Prune Gaussians completely above DSM+margin_high or below DTM-margin_low.
+          2. For bloated Gaussians straddling DSM or DTM: split directionally along
+             their dominant vertical principal axis, then trim child Gaussians whose
+             centers fall outside [DTM-margin_low, DSM+margin_high].
+          3. Small straddling Gaussians whose centers are outside are pruned directly
+             (preventing infinite splitting); small ones centered inside are left to
+             the soft elevation hinge loss.
+        """
+        n_points = self.get_xyz.shape[0]
+        if n_points == 0:
+            return {"pruned": 0, "split": 0, "children_kept": 0, "children_trimmed": 0}
+
+        manage_tmp_radii = getattr(self, "tmp_radii", None) is None
+        if manage_tmp_radii:
+            self.tmp_radii = torch.zeros((n_points,), dtype=torch.float32, device=self._xyz.device)
+
+        try:
+            xyz = self.get_xyz
+            scaling = self.get_scaling
+            rotation = self._rotation
+
+            xyz_dem = dem_constraint.transform_points(xyz)
+            R_scene, L_dem, sigma_dem = dem_constraint.compute_dem_basis(scaling, rotation)
+            bounds = dem_constraint.sample_footprint_bounds(xyz_dem, sigma_dem, k=extent_k)
+
+            valid = bounds["valid"]
+            z_hi = bounds["dsm_max"] + margin_high
+            z_lo = bounds["dtm_min"] - margin_low
+            z_dem = xyz_dem[:, 2]
+
+            g_top = z_dem + extent_k * sigma_dem[:, 2]
+            g_bot = z_dem - extent_k * sigma_dem[:, 2]
+
+            fully_above = valid & (g_bot > z_hi)
+            fully_below = valid & (g_top < z_lo)
+            fully_outside = fully_above | fully_below
+
+            violates_top = valid & (g_top > z_hi) & (~fully_outside)
+            violates_bot = valid & (g_bot < z_lo) & (~fully_outside)
+            straddling = violates_top | violates_bot
+
+            vertical_span = 2.0 * sigma_dem[:, 2]
+            can_split = vertical_span > min_scale_for_split
+
+            if allow_split:
+                to_split = straddling & can_split
+                if max_split_per_step > 0 and int(to_split.sum().item()) > max_split_per_step:
+                    excess = torch.maximum(g_top - z_hi, z_lo - g_bot)
+                    masked_excess = torch.where(to_split, excess, torch.full_like(excess, -1.0))
+                    _, top_idx = torch.topk(masked_excess, k=max_split_per_step)
+                    capped_split = torch.zeros_like(to_split)
+                    capped_split[top_idx] = True
+                    to_split = capped_split
+                small_center_out = straddling & (~can_split) & ((z_dem > z_hi) | (z_dem < z_lo))
+            else:
+                to_split = torch.zeros_like(valid)
+                small_center_out = straddling & ((z_dem > z_hi) | (z_dem < z_lo))
+
+            base_prune_mask = fully_outside | small_center_out
+            if prune_out_of_bounds:
+                base_prune_mask = base_prune_mask | (~valid)
+
+            num_split = int(to_split.sum().item())
+            num_pruned_orig = int(base_prune_mask.sum().item())
+            num_children_kept = 0
+            num_children_trimmed = 0
+
+            if num_split > 0:
+                c_count = max(2, int(split_children))
+                parent_L_dem = L_dem[to_split]
+                dom_axis = torch.abs(parent_L_dem[:, 2, :]).argmax(dim=1)  # (M,)
+
+                axis_idx = dom_axis.view(num_split, 1, 1).expand(num_split, 3, 1)
+                axis_dir = torch.gather(R_scene[to_split], dim=2, index=axis_idx).squeeze(-1)  # (M, 3)
+
+                parent_scales = scaling[to_split]
+                dom_scale = torch.gather(parent_scales, dim=1, index=dom_axis.unsqueeze(1)).squeeze(1)
+
+                child_scale_factor = max(0.25, min(0.65, 1.1 / float(c_count)))
+                new_dom_scale = torch.clamp_min(dom_scale * child_scale_factor, 1e-6)
+                child_scales_base = parent_scales.clone()
+                child_scales_base.scatter_(1, dom_axis.unsqueeze(1), new_dom_scale.unsqueeze(1))
+
+                fracs = torch.linspace(-0.5, 0.5, steps=c_count, device=xyz.device, dtype=xyz.dtype)
+                offsets = fracs.view(c_count, 1, 1) * (dom_scale.view(1, num_split, 1) * axis_dir.view(1, num_split, 3))
+
+                new_xyz = (xyz[to_split].unsqueeze(0) + offsets).reshape(c_count * num_split, 3)
+                new_scaling = self.scaling_inverse_activation(child_scales_base.repeat(c_count, 1))
+                new_rotation = rotation[to_split].repeat(c_count, 1)
+                new_features_dc = self._features_dc[to_split].repeat(c_count, 1, 1)
+                new_features_rest = self._features_rest[to_split].repeat(c_count, 1, 1)
+                new_opacity = self._opacity[to_split].repeat(c_count, 1)
+                new_tmp_radii = self.tmp_radii[to_split].repeat(c_count)
+
+                # Trim child Gaussians whose centers fall outside [DTM - margin_low, DSM + margin_high].
+                c_xyz_dem = dem_constraint.transform_points(new_xyz)
+                _, _, c_sigma_dem = dem_constraint.compute_dem_basis(
+                    self.scaling_activation(new_scaling), new_rotation
+                )
+                c_bounds = dem_constraint.sample_footprint_bounds(c_xyz_dem, c_sigma_dem, k=extent_k)
+                c_valid = c_bounds["valid"]
+                c_z = c_xyz_dem[:, 2]
+                c_z_hi = c_bounds["dsm_max"] + margin_high
+                c_z_lo = c_bounds["dtm_min"] - margin_low
+                child_prune_mask = c_valid & ((c_z > c_z_hi) | (c_z < c_z_lo))
+                if prune_out_of_bounds:
+                    child_prune_mask = child_prune_mask | (~c_valid)
+
+                keep_child = ~child_prune_mask
+                num_children_trimmed = int(child_prune_mask.sum().item())
+                num_children_kept = int(keep_child.sum().item())
+
+                full_prune_mask_base = base_prune_mask | to_split
+                if int((~full_prune_mask_base).sum().item()) + num_children_kept == 0:
+                    print("[DEM] Warning: constraint would remove all Gaussians; skipping enforcement step.")
+                    return {"pruned": 0, "split": 0, "children_kept": 0, "children_trimmed": 0}
+
+                if num_children_kept > 0:
+                    self.densification_postfix(
+                        new_xyz[keep_child],
+                        new_features_dc[keep_child],
+                        new_features_rest[keep_child],
+                        new_opacity[keep_child],
+                        new_scaling[keep_child],
+                        new_rotation[keep_child],
+                        new_tmp_radii[keep_child],
+                    )
+                    full_prune_mask = torch.cat(
+                        (full_prune_mask_base, torch.zeros((num_children_kept,), dtype=torch.bool, device=xyz.device))
+                    )
+                else:
+                    full_prune_mask = full_prune_mask_base
+
+                self.prune_points(full_prune_mask)
+            elif num_pruned_orig > 0:
+                if int((~base_prune_mask).sum().item()) == 0:
+                    print("[DEM] Warning: constraint would remove all Gaussians; skipping prune step.")
+                    return {"pruned": 0, "split": 0, "children_kept": 0, "children_trimmed": 0}
+                self.prune_points(base_prune_mask)
+
+            return {
+                "pruned": num_pruned_orig,
+                "split": num_split,
+                "children_kept": num_children_kept,
+                "children_trimmed": num_children_trimmed,
+            }
+        finally:
+            if manage_tmp_radii:
+                self.tmp_radii = None

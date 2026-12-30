@@ -97,6 +97,33 @@ class OptimizationParams(ParamGroup):
         self.depth_l1_weight_final = 0.01
         self.random_background = False
         self.optimizer_type = "default"
+        # DSM/DTM constraint parameters
+        self.use_dem_constraint = False
+        self.dsm_path = ""
+        self.dtm_path = ""
+        self.dem_cache_dir = ""
+        self.dem_target_res = 0.15
+        self.dem_transform = ""
+        self.dem_offset_x = 0.0
+        self.dem_offset_y = 0.0
+        self.dem_offset_z = 0.0
+        self.dem_yaw_deg = 0.0
+        self.dem_scale = 1.0
+        self.dem_margin_high_init = 1.5
+        self.dem_margin_high_final = 0.5
+        self.dem_margin_low_init = 1.5
+        self.dem_margin_low_final = 0.5
+        self.dem_extent_k = 2.0
+        self.dem_max_footprint_radius = 1.5
+        self.dem_lambda_loss = 0.05
+        self.dem_loss_from_iter = 500
+        self.dem_enforce_from_iter = 600
+        self.dem_enforce_interval = 100
+        self.dem_split_until_iter = 25_000
+        self.dem_min_scale_for_split = 0.4
+        self.dem_max_split_per_step = 5000
+        self.dem_split_children = 2
+        self.dem_prune_out_of_bounds = False
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
