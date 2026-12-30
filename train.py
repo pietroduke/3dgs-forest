@@ -149,19 +149,28 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         else:
             Ll1depth = 0
 
-        # DSM/DTM soft elevation hinge loss
+        # DSM/DTM soft elevation hinge loss (periodic + sparse autograd on violating subset)
         Ldem_val = 0.0
         dem_stats = None
-        if dem_constraint is not None and opt.dem_lambda_loss > 0 and iteration >= opt.dem_loss_from_iter:
+        if (
+            dem_constraint is not None
+            and opt.dem_lambda_loss > 0
+            and iteration >= opt.dem_loss_from_iter
+            and iteration % max(1, opt.dem_loss_interval) == 0
+        ):
             margin_high, margin_low = dem_constraint.get_margins(iteration, opt.iterations)
+            active_mask = None if opt.dem_loss_all_points else visibility_filter
             Ldem, dem_stats = dem_constraint.compute_elevation_loss(
-                xyz=gaussians.get_xyz,
-                scaling=gaussians.get_scaling,
-                rotation=gaussians._rotation,
-                opacity=gaussians.get_opacity,
+                raw_xyz=gaussians._xyz,
+                raw_scaling=gaussians._scaling,
+                raw_rotation=gaussians._rotation,
+                raw_opacity=gaussians._opacity,
                 margin_high=margin_high,
                 margin_low=margin_low,
                 k=opt.dem_extent_k,
+                active_mask=active_mask,
+                scaling_activation=gaussians.scaling_activation,
+                opacity_activation=gaussians.opacity_activation,
             )
             loss = loss + opt.dem_lambda_loss * Ldem
             Ldem_val = Ldem.item()
@@ -174,7 +183,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # Progress bar
             ema_loss_for_log = 0.4 * loss.item() + 0.6 * ema_loss_for_log
             ema_Ll1depth_for_log = 0.4 * Ll1depth + 0.6 * ema_Ll1depth_for_log
-            ema_dem_loss_for_log = 0.4 * Ldem_val + 0.6 * ema_dem_loss_for_log
+            if dem_stats is not None:
+                ema_dem_loss_for_log = 0.4 * Ldem_val + 0.6 * ema_dem_loss_for_log
 
             if iteration % 10 == 0:
                 postfix = {

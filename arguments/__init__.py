@@ -102,7 +102,7 @@ class OptimizationParams(ParamGroup):
         self.dsm_path = ""
         self.dtm_path = ""
         self.dem_cache_dir = ""
-        self.dem_target_res = 0.15
+        self.dem_target_res = 0.25
         self.dem_transform = ""
         self.dem_offset_x = 0.0
         self.dem_offset_y = 0.0
@@ -117,6 +117,8 @@ class OptimizationParams(ParamGroup):
         self.dem_max_footprint_radius = 1.5
         self.dem_lambda_loss = 0.05
         self.dem_loss_from_iter = 500
+        self.dem_loss_interval = 5
+        self.dem_loss_all_points = False
         self.dem_enforce_from_iter = 600
         self.dem_enforce_interval = 100
         self.dem_split_until_iter = 25_000

@@ -308,18 +308,30 @@ class DEMConstraint:
         dsm_clean = np.where(valid_mask, dsm_grid, -1e9).astype(np.float32)
         dtm_clean = np.where(valid_mask, dtm_grid, 1e9).astype(np.float32)
 
-        # Shape: (1, 1, H, W) for torch.nn.functional.grid_sample.
-        self.dsm_tensor = torch.from_numpy(dsm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
-        self.dtm_tensor = torch.from_numpy(dtm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
-        self.valid_tensor = torch.from_numpy(valid_mask.astype(np.float32)).to(self.device).unsqueeze(0).unsqueeze(0)
+        # Precompute 3x3 dilated DSM (local max) and eroded DTM (local min) once on GPU
+        # so the soft elevation loss only needs a single integer lookup per Gaussian.
+        with torch.no_grad():
+            dsm_2d = torch.from_numpy(dsm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
+            dtm_2d = torch.from_numpy(dtm_clean).to(self.device).unsqueeze(0).unsqueeze(0)
+            dsm_pad = F.pad(dsm_2d, (1, 1, 1, 1), mode="constant", value=-1e9)
+            dtm_pad = F.pad(dtm_2d, (1, 1, 1, 1), mode="constant", value=1e9)
+            self.dsm_dilated_2d = F.max_pool2d(dsm_pad, kernel_size=3, stride=1, padding=0).squeeze(0).squeeze(0).contiguous()
+            self.dtm_eroded_2d = (-F.max_pool2d(-dtm_pad, kernel_size=3, stride=1, padding=0)).squeeze(0).squeeze(0).contiguous()
+            self.valid_dilated_2d = ((self.dsm_dilated_2d > -1e8) & (self.dtm_eroded_2d < 1e8)).contiguous()
+            del dsm_2d, dtm_2d, dsm_pad, dtm_pad
+
+        self.inv_px_x = float(self.W) / self.span_x
+        self.inv_px_y = float(self.H) / self.span_y
 
         T_np = np.asarray(T_scene_to_dem, dtype=np.float64)
         self.T_scene_to_dem_np = T_np
         self.A = torch.tensor(T_np[:3, :3], dtype=torch.float32, device=self.device)
         self.t = torch.tensor(T_np[:3, 3], dtype=torch.float32, device=self.device)
+        self.a_z = self.A[2].contiguous()
+        self.t_z = self.t[2]
         self.A_inv = torch.linalg.inv(self.A)
 
-        # 9-point footprint offset pattern in normalized [-1, 1] units.
+        # 5-point cross footprint offset pattern in normalized [-1, 1] units (used in hard enforce).
         self.footprint_offsets = torch.tensor(
             [
                 [0.0, 0.0],
@@ -327,10 +339,6 @@ class DEMConstraint:
                 [1.0, 0.0],
                 [0.0, -1.0],
                 [0.0, 1.0],
-                [-1.0, -1.0],
-                [-1.0, 1.0],
-                [1.0, -1.0],
-                [1.0, 1.0],
             ],
             dtype=torch.float32,
             device=self.device,
@@ -436,6 +444,50 @@ class DEMConstraint:
         sigma = torch.sqrt(torch.sum(L_dem * L_dem, dim=-1) + 1e-12)
         return R_scene, L_dem, sigma
 
+    def _compute_z_and_sigma_z(
+        self, xyz: torch.Tensor, scaling: torch.Tensor, rotation: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Compute exact DEM elevation z_dem and vertical std sigma_z without building
+        full (N, 3, 3) rotation matrices. Exact for any Sim(3) transform A.
+        """
+        z_dem = torch.matmul(xyz, self.a_z) + self.t_z
+
+        q = rotation * torch.rsqrt(torch.sum(rotation * rotation, dim=-1, keepdim=True) + 1e-12)
+        w = q[:, 0:1]
+        v = q[:, 1:4]
+        a_z = self.a_z.unsqueeze(0)
+        # Compute R^T @ a_z via Rodrigues quaternion action (inverted sign on w).
+        t_vec = 2.0 * torch.cross(v, a_z.expand_as(v), dim=-1)
+        r_t_az = a_z - w * t_vec + torch.cross(v, t_vec, dim=-1)
+        l_dem_z = r_t_az * scaling
+        sigma_z = torch.sqrt(torch.sum(l_dem_z * l_dem_z, dim=-1) + 1e-12)
+        return z_dem, sigma_z
+
+    @torch.no_grad()
+    def sample_bounds_fast(self, xyz_dem: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Fast 1-point integer lookup against precomputed 3x3 dilated DSM / eroded DTM."""
+        N = xyz_dem.shape[0]
+        if N == 0:
+            empty_f = torch.empty((0,), dtype=xyz_dem.dtype, device=xyz_dem.device)
+            empty_b = torch.empty((0,), dtype=torch.bool, device=xyz_dem.device)
+            return {"valid": empty_b, "dsm_max": empty_f, "dtm_min": empty_f}
+
+        ix = torch.floor((xyz_dem[:, 0] - self.x_min) * self.inv_px_x).long()
+        iy = torch.floor((self.y_max - xyz_dem[:, 1]) * self.inv_px_y).long()
+        in_bounds = (ix >= 0) & (ix < self.W) & (iy >= 0) & (iy < self.H)
+
+        ix_c = ix.clamp_(0, self.W - 1)
+        iy_c = iy.clamp_(0, self.H - 1)
+
+        dsm_v = self.dsm_dilated_2d[iy_c, ix_c]
+        dtm_v = self.dtm_eroded_2d[iy_c, ix_c]
+        valid = in_bounds & self.valid_dilated_2d[iy_c, ix_c]
+
+        dsm_max = torch.where(valid, torch.maximum(dsm_v, dtm_v), torch.zeros_like(dsm_v))
+        dtm_min = torch.where(valid, dtm_v, torch.zeros_like(dtm_v))
+        return {"valid": valid, "dsm_max": dsm_max, "dtm_min": dtm_min}
+
     @torch.no_grad()
     def sample_footprint_bounds(
         self,
@@ -444,8 +496,8 @@ class DEMConstraint:
         k: Optional[float] = None,
     ) -> Dict[str, torch.Tensor]:
         """
-        Sample local max(DSM) and min(DTM) across each Gaussian's XY footprint.
-        Uses nearest-neighbor sampling with sentinel masking so NoData never corrupts bounds.
+        Sample local max(DSM) and min(DTM) across each Gaussian's XY footprint
+        using 5-point direct integer indexing against the dilated DSM / eroded DTM.
         """
         k_val = self.extent_k if k is None else float(k)
         N = xyz_dem.shape[0]
@@ -457,24 +509,20 @@ class DEMConstraint:
         rx = torch.clamp(k_val * sigma_dem[:, 0], min=0.0, max=self.max_footprint_radius)
         ry = torch.clamp(k_val * sigma_dem[:, 1], min=0.0, max=self.max_footprint_radius)
 
-        # (N, 9) query points in DEM XY.
+        # (N, 5) query points in DEM XY.
         qx = xyz_dem[:, 0:1] + rx.unsqueeze(1) * self.footprint_offsets[:, 0].unsqueeze(0)
         qy = xyz_dem[:, 1:2] + ry.unsqueeze(1) * self.footprint_offsets[:, 1].unsqueeze(0)
 
-        in_bounds = (qx >= self.x_min) & (qx <= self.x_max) & (qy >= self.y_min) & (qy <= self.y_max)
+        ix = torch.floor((qx - self.x_min) * self.inv_px_x).long()
+        iy = torch.floor((self.y_max - qy) * self.inv_px_y).long()
+        in_bounds = (ix >= 0) & (ix < self.W) & (iy >= 0) & (iy < self.H)
 
-        u = 2.0 * (qx - self.x_min) / self.span_x - 1.0
-        # Row 0 is y_max (north, v=-1), row H-1 is y_min (south, v=+1).
-        v = 2.0 * (self.y_max - qy) / self.span_y - 1.0
-        grid = torch.stack((u, v), dim=-1).view(1, N, 9, 2)
+        ix_c = ix.clamp_(0, self.W - 1)
+        iy_c = iy.clamp_(0, self.H - 1)
 
-        dsm_s = F.grid_sample(self.dsm_tensor, grid, mode="nearest", padding_mode="border", align_corners=False)
-        dtm_s = F.grid_sample(self.dtm_tensor, grid, mode="nearest", padding_mode="border", align_corners=False)
-        val_s = F.grid_sample(self.valid_tensor, grid, mode="nearest", padding_mode="zeros", align_corners=False)
-
-        dsm_s = dsm_s.view(N, 9)
-        dtm_s = dtm_s.view(N, 9)
-        sample_valid = (val_s.view(N, 9) > 0.5) & in_bounds
+        dsm_s = self.dsm_dilated_2d[iy_c, ix_c]
+        dtm_s = self.dtm_eroded_2d[iy_c, ix_c]
+        sample_valid = in_bounds & self.valid_dilated_2d[iy_c, ix_c]
 
         dsm_masked = torch.where(sample_valid, dsm_s, torch.full_like(dsm_s, -1e9))
         dtm_masked = torch.where(sample_valid, dtm_s, torch.full_like(dtm_s, 1e9))
@@ -482,7 +530,6 @@ class DEMConstraint:
         any_valid = sample_valid.any(dim=1)
         dsm_max = dsm_masked.max(dim=1).values
         dtm_min = dtm_masked.min(dim=1).values
-        # Safety invariant on valid pixels.
         dsm_max = torch.where(any_valid, torch.maximum(dsm_max, dtm_min), torch.zeros_like(dsm_max))
         dtm_min = torch.where(any_valid, dtm_min, torch.zeros_like(dtm_min))
 
@@ -490,48 +537,91 @@ class DEMConstraint:
 
     def compute_elevation_loss(
         self,
-        xyz: torch.Tensor,
-        scaling: torch.Tensor,
-        rotation: torch.Tensor,
-        opacity: torch.Tensor,
+        raw_xyz: torch.Tensor,
+        raw_scaling: torch.Tensor,
+        raw_rotation: torch.Tensor,
+        raw_opacity: torch.Tensor,
         margin_high: float,
         margin_low: float,
         k: Optional[float] = None,
+        active_mask: Optional[torch.Tensor] = None,
+        scaling_activation=torch.exp,
+        opacity_activation=torch.sigmoid,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """
-        Differentiable soft elevation hinge loss penalizing Gaussian vertical extent
-        protruding above DSM+margin_high or below DTM-margin_low.
-        Horizontal DEM footprint lookup is detached to prevent horizontal tearing at canopy cliffs.
+        Two-stage fast soft elevation hinge loss:
+          1. Under torch.no_grad(), evaluate candidate (optionally visible-only) Gaussians
+             with fast 1-point integer DEM indexing and no (N, 3, 3) matrix allocations.
+          2. Run autograd ONLY on the small subset of Gaussians actually violating DSM/DTM.
         """
         k_val = self.extent_k if k is None else float(k)
-        xyz_dem = self.transform_points(xyz)
-        _, _, sigma_dem = self.compute_dem_basis(scaling, rotation)
-
-        bounds = self.sample_footprint_bounds(xyz_dem.detach(), sigma_dem.detach(), k=k_val)
-        valid = bounds["valid"]
-
-        if not valid.any():
-            zero = xyz.new_tensor(0.0)
-            return zero, {"num_valid": 0.0, "num_above": 0.0, "num_below": 0.0, "max_excess": 0.0}
-
-        z_hi = bounds["dsm_max"] + margin_high
-        z_lo = bounds["dtm_min"] - margin_low
-
-        z_top = xyz_dem[:, 2] + k_val * sigma_dem[:, 2]
-        z_bot = xyz_dem[:, 2] - k_val * sigma_dem[:, 2]
-
-        upper_excess = F.relu(z_top - z_hi) * valid.float()
-        lower_excess = F.relu(z_lo - z_bot) * valid.float()
-
-        weights = opacity.squeeze(-1).detach()
-        denom = weights[valid].sum().clamp_min(1.0)
-        loss = (weights * (upper_excess + lower_excess)).sum() / denom
 
         with torch.no_grad():
-            stats = {
-                "num_valid": float(valid.sum().item()),
-                "num_above": float((valid & (upper_excess > 0)).sum().item()),
-                "num_below": float((valid & (lower_excess > 0)).sum().item()),
-                "max_excess": float(torch.maximum(upper_excess, lower_excess).max().item()),
-            }
-        return loss, stats
+            if active_mask is not None:
+                cand_idx = torch.nonzero(active_mask, as_tuple=False).squeeze(-1)
+                if cand_idx.numel() == 0:
+                    zero = raw_xyz.new_tensor(0.0)
+                    return zero, {"num_valid": 0.0, "num_above": 0.0, "num_below": 0.0, "max_excess": 0.0}
+                xyz_c = raw_xyz[cand_idx]
+                scale_c = scaling_activation(raw_scaling[cand_idx])
+                rot_c = raw_rotation[cand_idx]
+                op_c = opacity_activation(raw_opacity[cand_idx].squeeze(-1))
+            else:
+                cand_idx = None
+                xyz_c = raw_xyz
+                scale_c = scaling_activation(raw_scaling)
+                rot_c = raw_rotation
+                op_c = opacity_activation(raw_opacity.squeeze(-1))
+
+            # Only need X/Y for lookup and Z/sigma_z for elevation comparison.
+            xyz_dem_xy = torch.matmul(xyz_c, self.A[:2].t()) + self.t[:2]
+            z_dem_c, sigma_z_c = self._compute_z_and_sigma_z(xyz_c, scale_c, rot_c)
+
+            bounds = self.sample_bounds_fast(xyz_dem_xy)
+            valid = bounds["valid"]
+            if not valid.any():
+                zero = raw_xyz.new_tensor(0.0)
+                return zero, {"num_valid": 0.0, "num_above": 0.0, "num_below": 0.0, "max_excess": 0.0}
+
+            z_hi = bounds["dsm_max"] + margin_high
+            z_lo = bounds["dtm_min"] - margin_low
+            above = valid & ((z_dem_c + k_val * sigma_z_c) > z_hi)
+            below = valid & ((z_dem_c - k_val * sigma_z_c) < z_lo)
+            viol_local = above | below
+
+            num_valid = float(valid.sum().item())
+            num_above = float(above.sum().item())
+            num_below = float(below.sum().item())
+
+            if not viol_local.any():
+                zero = raw_xyz.new_tensor(0.0)
+                return zero, {"num_valid": num_valid, "num_above": 0.0, "num_below": 0.0, "max_excess": 0.0}
+
+            denom = op_c[valid].sum().clamp_min(1.0)
+            if cand_idx is not None:
+                viol_idx = cand_idx[viol_local]
+            else:
+                viol_idx = torch.nonzero(viol_local, as_tuple=False).squeeze(-1)
+            z_hi_v = z_hi[viol_local]
+            z_lo_v = z_lo[viol_local]
+            w_v = op_c[viol_local]
+
+        # Stage 2: Differentiable forward ONLY on violating Gaussians.
+        xyz_v = raw_xyz[viol_idx]
+        scale_v = scaling_activation(raw_scaling[viol_idx])
+        rot_v = raw_rotation[viol_idx]
+        z_dem_v, sigma_z_v = self._compute_z_and_sigma_z(xyz_v, scale_v, rot_v)
+
+        upper_excess = F.relu((z_dem_v + k_val * sigma_z_v) - z_hi_v)
+        lower_excess = F.relu(z_lo_v - (z_dem_v - k_val * sigma_z_v))
+        loss = (w_v * (upper_excess + lower_excess)).sum() / denom
+
+        with torch.no_grad():
+            max_excess = float(torch.maximum(upper_excess, lower_excess).max().item())
+
+        return loss, {
+            "num_valid": num_valid,
+            "num_above": num_above,
+            "num_below": num_below,
+            "max_excess": max_excess,
+        }
